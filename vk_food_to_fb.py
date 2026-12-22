@@ -580,16 +580,19 @@ def process_photo(url: str, idx: int, work_dir: Path, gemini_key: str | None, se
 
     arr = np.array(img)
     regions = detect_photo_regions_gemini(norm_buf_path.read_bytes(), gemini_key, secrets)
+    # Paint background labels BEFORE main recipe banners so bottle labels never clip banner text
+    regions.sort(key=lambda r: 0 if str(r.get("kind") or "banner").lower() != "banner" else 1)
     en_collected: list[str] = []
     covered_boxes: list[tuple[int, int, int, int]] = []
 
     for reg in regions:
         ym1, xm1, ym2, xm2 = [float(v) for v in reg["box_2d"]]
-        x1 = max(0, int(xm1 / 1000.0 * w) - max(8, int(w * 0.008)))
-        y1 = max(0, int(ym1 / 1000.0 * h) - max(6, int(h * 0.008)))
-        x2 = min(w, int(xm2 / 1000.0 * w) + max(8, int(w * 0.008)))
-        y2 = min(h, int(ym2 / 1000.0 * h) + max(8, int(h * 0.010)))
         kind = str(reg.get("kind") or "banner").lower()
+        extra_pad_y = max(14, int(h * 0.014)) if kind != "banner" else max(6, int(h * 0.008))
+        x1 = max(0, int(xm1 / 1000.0 * w) - max(8, int(w * 0.008)))
+        y1 = max(0, int(ym1 / 1000.0 * h) - extra_pad_y)
+        x2 = min(w, int(xm2 / 1000.0 * w) + max(8, int(w * 0.008)))
+        y2 = min(h, int(ym2 / 1000.0 * h) + extra_pad_y)
 
         if kind == "banner":
             x1, y1, x2, y2 = refine_white_banner_bounds(arr, x1, y1, x2, y2)
