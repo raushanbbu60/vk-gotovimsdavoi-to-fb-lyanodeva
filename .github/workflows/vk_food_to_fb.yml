@@ -33,11 +33,13 @@ jobs:
         with:
           python-version: "3.11"
 
-      - name: Install ffmpeg and bold English fonts
+      - name: Ensure ffmpeg and bold English fonts
         run: |
-          sudo apt-get update
-          sudo apt-get install -y ffmpeg fonts-dejavu-core fonts-liberation
-          sudo curl -fsSL "https://raw.githubusercontent.com/JulietaUla/Montserrat/master/fonts/ttf/Montserrat-Bold.ttf" -o /usr/share/fonts/Montserrat-Bold.ttf || true
+          if ! command -v ffmpeg >/dev/null 2>&1 || [ ! -f /usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf ]; then
+            sudo apt-get update
+            sudo apt-get install -y ffmpeg fonts-dejavu-core
+          fi
+          sudo curl -fsSL --connect-timeout 5 --max-time 15 "https://raw.githubusercontent.com/JulietaUla/Montserrat/master/fonts/ttf/Montserrat-Bold.ttf" -o /usr/share/fonts/Montserrat-Bold.ttf || true
 
       - name: Install yt-dlp, PaddleOCR CPU, Pillow, EasyOCR fallback, and translator
         run: |
