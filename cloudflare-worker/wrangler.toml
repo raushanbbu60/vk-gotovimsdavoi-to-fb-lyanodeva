@@ -1,0 +1,17 @@
+name = "vk-gotovimsdavoi-watcher"
+main = "src/index.js"
+compatibility_date = "2025-11-01"
+
+[triggers]
+crons = ["* * * * *"]
+
+[vars]
+VK_OWNER_ID = "-233024609"
+GITHUB_OWNER = "raushanbbu60"
+GITHUB_REPO = "vk-gotovimsdavoi-to-fb-lyanodeva"
+GITHUB_WORKFLOW = "vk_food_to_fb.yml"
+GITHUB_REF = "main"
+
+[[kv_namespaces]]
+binding = "VK_GOTOVIMSDAVOI_STATE"
+id = "009206581ca1415e8bad273520f78a9b"
