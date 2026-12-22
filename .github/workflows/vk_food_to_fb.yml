@@ -33,21 +33,18 @@ jobs:
         with:
           python-version: "3.11"
 
-      - name: Ensure ffmpeg and bold English fonts
+      - name: Ensure ffmpeg, Tesseract Russian OCR, and bold English fonts
         run: |
-          if ! command -v ffmpeg >/dev/null 2>&1 || [ ! -f /usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf ]; then
-            sudo apt-get update
-            sudo apt-get install -y ffmpeg fonts-dejavu-core
-          fi
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg tesseract-ocr tesseract-ocr-rus fonts-dejavu-core
           sudo curl -fsSL --connect-timeout 5 --max-time 15 "https://raw.githubusercontent.com/JulietaUla/Montserrat/master/fonts/ttf/Montserrat-Bold.ttf" -o /usr/share/fonts/Montserrat-Bold.ttf || true
 
-      - name: Install yt-dlp, PaddleOCR CPU, Pillow, EasyOCR fallback, and translator
+      - name: Install lightweight dependencies (yt-dlp, Pillow, pytesseract, numpy, translator)
         run: |
           python -m pip install --upgrade pip
-          pip install -U --pre "yt-dlp[default]" requests Pillow deep-translator numpy
-          pip install --extra-index-url https://download.pytorch.org/whl/cpu paddlepaddle paddleocr easyocr
+          pip install -U --pre "yt-dlp[default]" requests Pillow deep-translator numpy pytesseract
 
-      - name: Run VK food OCR & Facebook Page pipeline
+      - name: Run VK food photo OCR & fast video Facebook pipeline
         env:
           VK_TOKEN: ${{ secrets.VK_TOKEN }}
           VK_OWNER_ID: ${{ secrets.VK_OWNER_ID }}

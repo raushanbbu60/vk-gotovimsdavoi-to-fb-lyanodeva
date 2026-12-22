@@ -2,7 +2,5 @@ requests>=2.31.0
 yt-dlp
 Pillow>=10.0.0
 deep-translator>=1.11.4
-paddlepaddle>=2.6.0
-paddleocr>=2.7.0
-easyocr>=1.7.1
 numpy>=1.24.0
+pytesseract>=0.3.10

@@ -1,3 +1,4 @@
+import base64
 import json
 import os
 import re
@@ -8,11 +9,8 @@ import time
 from pathlib import Path
 from typing import Any
 
-# Prevent PaddlePaddle 3.x PIR/OneDNN NotImplementedError on GitHub Linux CPUs
-os.environ.setdefault("FLAGS_use_mkldnn", "0")
-os.environ.setdefault("FLAGS_enable_pir_api", "0")
-os.environ.setdefault("PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK", "True")
-
+import numpy as np
+import pytesseract
 import requests
 from PIL import Image, ImageDraw, ImageEnhance, ImageFilter, ImageFont, ImageOps
 
@@ -198,160 +196,10 @@ def fetch_vk_items(owner_id: int, vk_token: str, secrets: list[str]) -> list[dic
 
 
 # ---------------------------------------------------------------------------
-# OCR (PaddleOCR CPU primary, EasyOCR fallback)
+# Gemini Flash Calls (Vision OCR + Text Translation + Food Captioning)
 # ---------------------------------------------------------------------------
 
-class OcrEngine:
-    def __init__(self) -> None:
-        self.backend = ""
-        self.engine: Any = None
-        self._init_engine()
-
-    def _init_engine(self) -> None:
-        try:
-            from paddleocr import PaddleOCR
-            for kwargs in (
-                {"use_textline_orientation": True, "lang": "ru", "enable_mkldnn": False},
-                {"use_textline_orientation": True, "lang": "ru"},
-                {"use_angle_cls": True, "lang": "ru", "use_gpu": False, "enable_mkldnn": False, "show_log": False},
-                {"use_angle_cls": True, "lang": "ru", "show_log": False},
-                {"lang": "ru"},
-            ):
-                try:
-                    self.engine = PaddleOCR(**kwargs)
-                    self.backend = "paddle"
-                    print(f"[info] Initialized PaddleOCR ({kwargs})")
-                    return
-                except (TypeError, ValueError):
-                    continue
-        except Exception as exc:
-            print(f"[warn] PaddleOCR init failed ({exc}); trying EasyOCR...", file=sys.stderr)
-
-        self._init_easyocr()
-
-    def _init_easyocr(self) -> None:
-        try:
-            import easyocr
-            self.engine = easyocr.Reader(["ru", "en"], gpu=False, verbose=False)
-            self.backend = "easyocr"
-            print("[info] Initialized EasyOCR CPU fallback")
-        except Exception as exc:
-            raise RuntimeError(f"Both PaddleOCR and EasyOCR failed to initialize: {exc}")
-
-    def detect_cyrillic_lines(self, image_path: Path) -> list[dict[str, Any]]:
-        raw_boxes: list[dict[str, Any]] = []
-        if self.backend == "paddle":
-            try:
-                raw_boxes = self._run_paddle(image_path)
-            except Exception as exc:
-                print(f"[warn] PaddleOCR inference failed ({exc}); switching to EasyOCR fallback...", file=sys.stderr)
-                self._init_easyocr()
-                raw_boxes = self._run_easyocr(image_path)
-        elif self.backend == "easyocr":
-            raw_boxes = self._run_easyocr(image_path)
-
-        filtered = [
-            b for b in raw_boxes
-            if b["conf"] >= 0.40 and CYRILLIC_RE.search(b["text"])
-        ]
-        return merge_text_blocks(filtered)
-
-    def _run_paddle(self, image_path: Path) -> list[dict[str, Any]]:
-        out: list[dict[str, Any]] = []
-        try:
-            res = self.engine.predict(str(image_path)) if hasattr(self.engine, "predict") else self.engine.ocr(str(image_path))
-        except Exception:
-            res = self.engine.ocr(str(image_path))
-
-        if not res:
-            return out
-
-        for item in res:
-            # PaddleOCR v3 dict/object style
-            if isinstance(item, dict) or (hasattr(item, "get") and hasattr(item, "keys")):
-                polys = item.get("rec_polys") or item.get("dt_polys") or []
-                texts = item.get("rec_texts") or []
-                scores = item.get("rec_scores") or []
-                for idx, text in enumerate(texts):
-                    if idx >= len(polys):
-                        break
-                    poly = polys[idx]
-                    conf = float(scores[idx]) if idx < len(scores) else 0.9
-                    xs = [float(p[0]) for p in poly]
-                    ys = [float(p[1]) for p in poly]
-                    out.append({"x1": min(xs), "y1": min(ys), "x2": max(xs), "y2": max(ys), "text": str(text).strip(), "conf": conf})
-            # PaddleOCR v2 nested list style
-            elif isinstance(item, list):
-                for row in item:
-                    if not isinstance(row, (list, tuple)) or len(row) < 2:
-                        continue
-                    poly, rec = row[0], row[1]
-                    if not isinstance(rec, (list, tuple)) or len(rec) < 2:
-                        continue
-                    text, conf = str(rec[0]).strip(), float(rec[1])
-                    xs = [float(p[0]) for p in poly]
-                    ys = [float(p[1]) for p in poly]
-                    out.append({"x1": min(xs), "y1": min(ys), "x2": max(xs), "y2": max(ys), "text": text, "conf": conf})
-        return out
-
-    def _run_easyocr(self, image_path: Path) -> list[dict[str, Any]]:
-        out: list[dict[str, Any]] = []
-        res = self.engine.readtext(str(image_path))
-        for poly, text, conf in res:
-            xs = [float(p[0]) for p in poly]
-            ys = [float(p[1]) for p in poly]
-            out.append({"x1": min(xs), "y1": min(ys), "x2": max(xs), "y2": max(ys), "text": str(text).strip(), "conf": float(conf)})
-        return out
-
-
-def merge_text_blocks(boxes: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    if not boxes:
-        return []
-    ordered = sorted(boxes, key=lambda b: (b["y1"], b["x1"]))
-    groups: list[dict[str, Any]] = []
-
-    for b in ordered:
-        placed = False
-        bw = max(b["x2"] - b["x1"], 1.0)
-        bh = max(b["y2"] - b["y1"], 1.0)
-        bcx = (b["x1"] + b["x2"]) / 2.0
-
-        for g in groups:
-            gw = max(g["x2"] - g["x1"], 1.0)
-            gh = max(g["y2"] - g["y1"], 1.0)
-            gcx = (g["x1"] + g["x2"]) / 2.0
-            overlap_x = min(g["x2"], b["x2"]) - max(g["x1"], b["x1"])
-            horiz_close = overlap_x > -0.15 * max(bw, gw) or abs(bcx - gcx) <= 0.45 * max(bw, gw)
-            gap_y = b["y1"] - g["y2"]
-            vert_close = -0.35 * max(bh, gh) <= gap_y <= 0.85 * max(bh, gh)
-            if horiz_close and vert_close:
-                g["x1"] = min(g["x1"], b["x1"])
-                g["y1"] = min(g["y1"], b["y1"])
-                g["x2"] = max(g["x2"], b["x2"])
-                g["y2"] = max(g["y2"], b["y2"])
-                g["lines"].append(b["text"])
-                placed = True
-                break
-        if not placed:
-            groups.append({
-                "x1": b["x1"], "y1": b["y1"], "x2": b["x2"], "y2": b["y2"],
-                "lines": [b["text"]],
-            })
-
-    return [
-        {
-            "x1": g["x1"], "y1": g["y1"], "x2": g["x2"], "y2": g["y2"],
-            "text": " ".join(g["lines"]).strip(),
-        }
-        for g in groups
-    ]
-
-
-# ---------------------------------------------------------------------------
-# Gemini Flash Translation & Food Captioning
-# ---------------------------------------------------------------------------
-
-def call_gemini(prompt: str, gemini_key: str | None, secrets: list[str], temp: float = 0.5) -> str | None:
+def call_gemini(parts: list[dict[str, Any]], gemini_key: str | None, secrets: list[str], temp: float = 0.2) -> str | None:
     if not gemini_key:
         return None
     for model in GEMINI_MODELS:
@@ -361,20 +209,20 @@ def call_gemini(prompt: str, gemini_key: str | None, secrets: list[str], temp: f
                     f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
                     headers={"Content-Type": "application/json", "x-goog-api-key": gemini_key},
                     json={
-                        "contents": [{"parts": [{"text": prompt}]}],
-                        "generationConfig": {"maxOutputTokens": 1200, "temperature": temp},
+                        "contents": [{"parts": parts}],
+                        "generationConfig": {"maxOutputTokens": 1600, "temperature": temp},
                     },
-                    timeout=30,
+                    timeout=35,
                 )
                 if r.status_code == 200:
                     cand = (r.json().get("candidates") or [{}])[0]
                     if cand.get("finishReason") == "STOP":
-                        parts = [
+                        text_parts = [
                             p.get("text", "")
                             for p in (cand.get("content") or {}).get("parts") or []
                             if isinstance(p, dict) and not p.get("thought") and p.get("text")
                         ]
-                        txt = "".join(parts).strip()
+                        txt = "".join(text_parts).strip()
                         if txt:
                             return txt
                     break
@@ -388,41 +236,35 @@ def call_gemini(prompt: str, gemini_key: str | None, secrets: list[str], temp: f
     return None
 
 
-def translate_russian_banners(ru_texts: list[str], gemini_key: str | None, secrets: list[str]) -> list[str]:
+def translate_lines_fallback(ru_texts: list[str], gemini_key: str | None, secrets: list[str]) -> list[str]:
     if not ru_texts:
         return []
     prompt = (
-        "Translate each Russian cooking card/overlay snippet below into crisp, appetizing, concise USA English.\n"
-        "Rules:\n"
-        "- Keep each item short so it fits cleanly inside the original on-screen pill box.\n"
-        "- Convert Russian metric units naturally when helpful (e.g. '450 г' -> '1 lb' or '16 oz', '200 мл' -> '3/4 cup', 'ст. л.' -> 'tbsp').\n"
-        "- ZERO Cyrillic characters.\n"
-        "Return ONLY a valid JSON array of English strings with the exact same length and order.\n\n"
-        f"Input JSON:\n{json.dumps(ru_texts, ensure_ascii=False)}"
+        "Translate each Russian food card text snippet into crisp, concise USA English (convert г/мл to oz/lb/cup naturally). "
+        "Return ONLY a JSON array of English strings in the same order with ZERO Cyrillic characters:\n"
+        f"{json.dumps(ru_texts, ensure_ascii=False)}"
     )
-    raw = call_gemini(prompt, gemini_key, secrets, temp=0.3)
+    raw = call_gemini([{"text": prompt}], gemini_key, secrets, temp=0.2)
     if raw:
         m = re.search(r"\[[\s\S]*\]", raw)
         if m:
             try:
                 parsed = json.loads(m.group(0))
                 if isinstance(parsed, list) and len(parsed) == len(ru_texts):
-                    cleaned = [strip_cyrillic_and_urls(str(x)) or "Fresh Step" for x in parsed]
-                    if all(not CYRILLIC_RE.search(c) for c in cleaned):
-                        return cleaned
+                    return [strip_cyrillic_and_urls(str(x)) or "Cooking Step" for x in parsed]
             except Exception:
                 pass
 
-    results: list[str] = []
+    out: list[str] = []
     for txt in ru_texts:
         en = ""
         try:
             from deep_translator import GoogleTranslator
-            en = GoogleTranslator(source="ru", target="en").translate(txt[:500]) or ""
+            en = GoogleTranslator(source="ru", target="en").translate(txt[:400]) or ""
         except Exception:
             pass
-        results.append(strip_cyrillic_and_urls(en) or "Next Cooking Step")
-    return results
+        out.append(strip_cyrillic_and_urls(en) or "Cooking Step")
+    return out
 
 
 def format_food_caption(raw_text: str) -> str:
@@ -434,7 +276,7 @@ def format_food_caption(raw_text: str) -> str:
         for ln in body.splitlines()
         if ln.strip() and not ENGAGEMENT_BAIT_RE.search(ln)
     ]
-    body_text = "\n".join(lines).strip() or "Homemade comfort food made easy in one pot—rich, tender, and full of flavor!"
+    body_text = "\n".join(lines).strip() or "Rich, comforting homemade dish made simple—tender, savory, and ready to serve!"
 
     seen: set[str] = set()
     tags: list[str] = []
@@ -456,19 +298,19 @@ def format_food_caption(raw_text: str) -> str:
 
 
 def generate_food_caption(ru_caption: str, ocr_en_lines: list[str], gemini_key: str | None, secrets: list[str]) -> str:
-    context = "\n".join([ru_caption or "", *ocr_en_lines]).strip()[:2500]
+    context = "\n".join([ru_caption or "", *ocr_en_lines]).strip()[:2600]
     prompt = (
-        "Turn this Russian cooking post/recipe into a warm, appetizing, high-performing 100% USA English Facebook food caption.\n"
+        "Turn this Russian cooking post/recipe into a warm, appetizing, high-performing English Facebook caption targeting USA & Tier-1 audiences.\n"
         "Requirements:\n"
-        "- Warm, punchy opening hook about the dish.\n"
-        "- If ingredients or recipe steps are present, include a clean, concise US-friendly summary (convert г/мл naturally).\n"
-        "- Blank line followed by 5 to 8 relevant English food hashtags (e.g. #easyrecipes #homecooking #quickmeals #dinnerideas #comfortfood).\n"
-        "- Strictly Facebook Policy-Safe: NO engagement bait (never ask to like, share, comment, follow, or subscribe).\n"
+        "- Strong, relatable opening hook about the dish.\n"
+        "- If ingredients or steps are present, include a clean US-friendly summary (convert г/мл naturally).\n"
+        "- Blank line followed by 5 to 8 relevant English food hashtags (e.g. #easyrecipes #homecooking #comfortfood #dinnerideas #quickmeals).\n"
+        "- Strictly Facebook Policy-Safe: ZERO engagement bait (never ask to like, share, comment, follow, or subscribe).\n"
         "- ZERO Russian/Cyrillic characters and ZERO URLs.\n"
         "Return ONLY the final caption and hashtags.\n\n"
-        f"Source content:\n{context or 'Delicious homemade cooking recipe'}"
+        f"Source content:\n{context or 'Delicious homemade comfort food recipe'}"
     )
-    raw = call_gemini(prompt, gemini_key, secrets, temp=0.7)
+    raw = call_gemini([{"text": prompt}], gemini_key, secrets, temp=0.7)
     if raw and len(re.findall(r"#[A-Za-z0-9_]+", raw)) >= 3:
         return format_food_caption(raw)
 
@@ -479,92 +321,237 @@ def generate_food_caption(ru_caption: str, ocr_en_lines: list[str], gemini_key: 
             translated = GoogleTranslator(source="auto", target="en").translate(ru_caption[:1200]) or ""
         except Exception:
             pass
-    fallback_body = strip_cyrillic_and_urls(translated) or (
-        "Savory homemade comfort cooking made simple step by step!"
-    )
+    fallback_body = strip_cyrillic_and_urls(translated) or "Savory homemade cooking made easy step by step!"
     return format_food_caption(f"{fallback_body}\n\n#easyrecipes #homecooking #quickmeals #dinnerideas #comfortfood #cookingreels")
 
 
 # ---------------------------------------------------------------------------
-# Pill Card Rendering & Media Polish
+# Seamless Photo Russian -> English Text Replacement (Gemini Vision + Tesseract)
 # ---------------------------------------------------------------------------
 
-def wrap_and_fit_text(draw: ImageDraw.ImageDraw, text: str, max_w: int, max_h: int) -> tuple[ImageFont.FreeTypeFont | ImageFont.ImageFont, list[str], int]:
-    start_size = max(14, min(68, int(max_h * 0.45)))
-    for size in range(start_size, 11, -2):
+def hex_to_rgb(hex_str: str | None, default: tuple[int, int, int]) -> tuple[int, int, int]:
+    h = (hex_str or "").strip().lstrip("#")
+    if len(h) == 6:
+        try:
+            return (int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16))
+        except Exception:
+            pass
+    return default
+
+
+def sample_local_bg(arr: np.ndarray, x1: int, y1: int, x2: int, y2: int) -> tuple[int, int, int]:
+    h, w, _ = arr.shape
+    ring: list[np.ndarray] = []
+    if y1 >= 2:
+        ring.append(arr[max(0, y1 - 3):y1, max(0, x1):min(w, x2)].reshape(-1, 3))
+    if y2 + 2 < h:
+        ring.append(arr[y2:min(h, y2 + 3), max(0, x1):min(w, x2)].reshape(-1, 3))
+    if x1 >= 2:
+        ring.append(arr[max(0, y1):min(h, y2), max(0, x1 - 3):x1].reshape(-1, 3))
+    if x2 + 2 < w:
+        ring.append(arr[max(0, y1):min(h, y2), x2:min(w, x2 + 3)].reshape(-1, 3))
+    if not ring:
+        patch = arr[max(0, y1):min(h, y2), max(0, x1):min(w, x2)].reshape(-1, 3)
+        if len(patch) == 0:
+            return (255, 255, 255)
+        med = np.median(patch, axis=0)
+        return (int(med[0]), int(med[1]), int(med[2]))
+    samples = np.concatenate(ring, axis=0)
+    # Prefer the brighter surface mode on white/light banners so dark border shadows don't muddy white cards
+    lum = samples.mean(axis=1)
+    bright = samples[lum >= np.percentile(lum, 60)]
+    chosen = np.median(bright if len(bright) > 0 else samples, axis=0)
+    return (int(chosen[0]), int(chosen[1]), int(chosen[2]))
+
+
+def refine_white_banner_bounds(arr: np.ndarray, x1: int, y1: int, x2: int, y2: int) -> tuple[int, int, int, int]:
+    """Expand/snap box within a bright banner so 100% of dark Russian glyph ascenders/descenders are covered cleanly."""
+    h, w, _ = arr.shape
+    gray = arr.mean(axis=2)
+    # Inspect a tight margin around Gemini's box to capture every line/descender inside the white pill without hitting background props
+    sx1, sy1 = max(0, x1 - 10), max(0, y1 - 10)
+    sx2, sy2 = min(w, x2 + 10), min(h, y2 + 14)
+    sub = gray[sy1:sy2, sx1:sx2]
+    if sub.size == 0:
+        return x1, y1, x2, y2
+    # White banner rows have very bright background (>235) with dark text pixels (<150)
+    row_max = np.percentile(sub, 92, axis=1)
+    bright_rows = row_max > 225
+    if not np.any(bright_rows):
+        return x1, y1, x2, y2
+
+    dark_mask = (sub < 160) & bright_rows[:, None]
+    ys, xs = np.where(dark_mask)
+    if len(ys) == 0:
+        return x1, y1, x2, y2
+
+    nx1 = min(x1, sx1 + int(xs.min()) - 8)
+    ny1 = min(y1, sy1 + int(ys.min()) - 6)
+    nx2 = max(x2, sx1 + int(xs.max()) + 8)
+    ny2 = max(y2, sy1 + int(ys.max()) + 8)
+    return max(0, nx1), max(0, ny1), min(w, nx2), min(h, ny2)
+
+
+def wrap_and_fit_text(draw: ImageDraw.ImageDraw, text: str, max_w: int, max_h: int) -> tuple[ImageFont.FreeTypeFont | ImageFont.ImageFont, list[str], int, list[int], list[int]]:
+    # Preserve explicit line breaks when helpful, or dynamically re-wrap to fill box cleanly at max readable font size
+    start_size = max(14, min(74, int(max_h * 0.44)))
+    for size in range(start_size, 9, -2):
         font = load_bold_font(size)
-        words = text.split()
+        words = text.replace("\n", " ").split()
         if not words:
-            return font, [""], size
+            return font, [""], 2, [0], [0]
         lines: list[str] = []
         cur = words[0]
-        too_wide = False
+        bad = False
         for w in words[1:]:
             test = f"{cur} {w}"
-            bbox = draw.textbbox((0, 0), test, font=font)
-            if (bbox[2] - bbox[0]) <= max_w:
+            bb = draw.textbbox((0, 0), test, font=font)
+            if (bb[2] - bb[0]) <= max_w:
                 cur = test
             else:
                 lines.append(cur)
                 cur = w
         lines.append(cur)
 
-        line_heights: list[int] = []
+        widths: list[int] = []
+        heights: list[int] = []
         for ln in lines:
             bb = draw.textbbox((0, 0), ln, font=font)
-            if (bb[2] - bb[0]) > max_w:
-                too_wide = True
+            lw, lh = bb[2] - bb[0], bb[3] - bb[1]
+            if lw > max_w:
+                bad = True
                 break
-            line_heights.append(bb[3] - bb[1])
-        if too_wide:
+            widths.append(lw)
+            heights.append(lh)
+        if bad:
             continue
-        spacing = max(3, int(size * 0.22))
-        total_h = sum(line_heights) + spacing * max(0, len(lines) - 1)
+        spacing = max(3, int(size * 0.24))
+        total_h = sum(heights) + spacing * max(0, len(lines) - 1)
         if total_h <= max_h:
-            return font, lines, spacing
+            return font, lines, spacing, widths, heights
 
-    font = load_bold_font(12)
-    return font, [text], 2
+    font = load_bold_font(10)
+    bb = draw.textbbox((0, 0), text, font=font)
+    return font, [text], 2, [bb[2] - bb[0]], [bb[3] - bb[1]]
 
 
-def render_pill_onto_image(img: Image.Image, box: tuple[int, int, int, int], en_text: str) -> None:
+def paint_seamless_replacement(img: Image.Image, box: tuple[int, int, int, int], en_text: str, bg_rgb: tuple[int, int, int], fg_rgb: tuple[int, int, int], kind: str) -> None:
     x1, y1, x2, y2 = box
-    w, h = x2 - x1, y2 - y1
-    if w < 20 or h < 14:
+    bw, bh = x2 - x1, y2 - y1
+    if bw < 16 or bh < 12:
         return
-    overlay = Image.new("RGBA", img.size, (0, 0, 0, 0))
-    draw = ImageDraw.Draw(overlay)
-    radius = max(10, min(28, int(min(w, h) * 0.28)))
-    draw.rounded_rectangle(
-        [x1, y1, x2, y2],
-        radius=radius,
-        fill=(255, 252, 245, 246),
-        outline=(225, 220, 210, 255),
-        width=2,
-    )
-    pad_x = max(10, int(w * 0.06))
-    pad_y = max(6, int(h * 0.10))
-    font, lines, spacing = wrap_and_fit_text(draw, en_text, max(20, w - 2 * pad_x), max(12, h - 2 * pad_y))
+    draw = ImageDraw.Draw(img)
+    rad = max(6, min(20, int(min(bw, bh) * 0.18))) if kind == "banner" else 4
+    # Exact matched surface fill with zero jarring gray outline borders
+    draw.rounded_rectangle([x1, y1, x2, y2], radius=rad, fill=bg_rgb)
+    if not en_text:
+        return
 
-    heights = []
-    widths = []
-    for ln in lines:
-        bb = draw.textbbox((0, 0), ln, font=font)
-        widths.append(bb[2] - bb[0])
-        heights.append(bb[3] - bb[1])
+    pad_x = max(8, int(bw * 0.03))
+    pad_y = max(4, int(bh * 0.06))
+    font, lines, spacing, widths, heights = wrap_and_fit_text(draw, en_text, max(12, bw - 2 * pad_x), max(10, bh - 2 * pad_y))
     total_h = sum(heights) + spacing * max(0, len(lines) - 1)
-    cur_y = y1 + (h - total_h) / 2.0
-
+    cy = y1 + (bh - total_h) / 2.0 - 1.0
     for idx, ln in enumerate(lines):
-        cur_x = x1 + (w - widths[idx]) / 2.0
-        draw.text((cur_x, cur_y), ln, font=font, fill=(24, 24, 24, 255))
-        cur_y += heights[idx] + spacing
+        # Adjust for PIL top-bearing offset so text sits optically centered
+        bb = draw.textbbox((0, 0), ln, font=font)
+        cx = x1 + (bw - widths[idx]) / 2.0 - bb[0]
+        draw.text((cx, cy - bb[1]), ln, font=font, fill=fg_rgb)
+        cy += heights[idx] + spacing
 
-    combined = Image.alpha_composite(img.convert("RGBA"), overlay).convert("RGB")
-    img.paste(combined)
+
+def detect_photo_regions_gemini(img_bytes: bytes, gemini_key: str | None, secrets: list[str]) -> list[dict[str, Any]]:
+    b64 = base64.b64encode(img_bytes).decode("ascii")
+    prompt = (
+        "Detect EVERY single region containing Russian/Cyrillic text in this photo (both main recipe banner cards AND any background bottle/package labels).\n"
+        "For each distinct Russian text block/card, return a JSON object with:\n"
+        '- "box_2d": [ymin, xmin, ymax, xmax] in 0..1000 normalized coordinates covering ALL lines of that Russian text block.\n'
+        '- "kind": "banner" or "label"\n'
+        '- "bg_hex": exact hex color of the surface immediately behind the Russian text (e.g. "#FFFFFF")\n'
+        '- "text_hex": exact hex color of the Russian text (e.g. "#000000")\n'
+        '- "ru_text": exact Russian text\n'
+        '- "en_text": concise, natural USA English translation matching the length/line count of the Russian text (or short 1-2 word English label for background package/bottle labels).\n'
+        "Return ONLY a valid JSON array (or [] if zero Cyrillic text exists)."
+    )
+    raw = call_gemini(
+        [{"inline_data": {"mime_type": "image/jpeg", "data": b64}}, {"text": prompt}],
+        gemini_key,
+        secrets,
+        temp=0.1,
+    )
+    if not raw:
+        return []
+    m = re.search(r"\[[\s\S]*\]", raw)
+    if not m:
+        return []
+    try:
+        data = json.loads(m.group(0))
+        if isinstance(data, list):
+            return [x for x in data if isinstance(x, dict) and isinstance(x.get("box_2d"), list) and len(x["box_2d"]) == 4]
+    except Exception:
+        pass
+    return []
 
 
-def process_photo(url: str, idx: int, work_dir: Path, ocr: OcrEngine, gemini_key: str | None, secrets: list[str]) -> tuple[Path, list[str]]:
+def tesseract_cyrillic_blocks(img: Image.Image) -> list[dict[str, Any]]:
+    """Fast local Russian OCR safety check to catch any missed Cyrillic text anywhere on the image."""
+    try:
+        data = pytesseract.image_to_data(img, lang="rus", output_type=pytesseract.Output.DICT)
+    except Exception as exc:
+        print(f"[warn] Tesseract rus check skipped: {exc}", file=sys.stderr)
+        return []
+
+    lines_map: dict[tuple[int, int, int], dict[str, Any]] = {}
+    n = len(data.get("text") or [])
+    for i in range(n):
+        word = (data["text"][i] or "").strip()
+        try:
+            conf = float(data["conf"][i])
+        except Exception:
+            conf = -1.0
+        if not word or conf < 30 or not CYRILLIC_RE.search(word):
+            continue
+        x, y, bw, bh = int(data["left"][i]), int(data["top"][i]), int(data["width"][i]), int(data["height"][i])
+        key = (int(data["block_num"][i]), int(data["par_num"][i]), int(data["line_num"][i]))
+        if key not in lines_map:
+            lines_map[key] = {"x1": x, "y1": y, "x2": x + bw, "y2": y + bh, "words": [word]}
+        else:
+            entry = lines_map[key]
+            entry["x1"] = min(entry["x1"], x)
+            entry["y1"] = min(entry["y1"], y)
+            entry["x2"] = max(entry["x2"], x + bw)
+            entry["y2"] = max(entry["y2"], y + bh)
+            entry["words"].append(word)
+
+    # Merge stacked adjacent Russian lines into single clean blocks
+    ordered = sorted(lines_map.values(), key=lambda g: (g["y1"], g["x1"]))
+    merged: list[dict[str, Any]] = []
+    for ln in ordered:
+        txt = " ".join(ln["words"])
+        lh = max(1, ln["y2"] - ln["y1"])
+        lw = max(1, ln["x2"] - ln["x1"])
+        cx = (ln["x1"] + ln["x2"]) / 2.0
+        placed = False
+        for g in merged:
+            gh = max(1, g["y2"] - g["y1"])
+            gw = max(1, g["x2"] - g["x1"])
+            gcx = (g["x1"] + g["x2"]) / 2.0
+            overlap_x = min(g["x2"], ln["x2"]) - max(g["x1"], ln["x1"])
+            gap_y = ln["y1"] - g["y2"]
+            if (overlap_x > 0 or abs(cx - gcx) <= 0.4 * max(lw, gw)) and (-0.3 * max(lh, gh) <= gap_y <= 0.8 * max(lh, gh)):
+                g["x1"] = min(g["x1"], ln["x1"])
+                g["y1"] = min(g["y1"], ln["y1"])
+                g["x2"] = max(g["x2"], ln["x2"])
+                g["y2"] = max(g["y2"], ln["y2"])
+                g["text"] += " " + txt
+                placed = True
+                break
+        if not placed:
+            merged.append({"x1": ln["x1"], "y1": ln["y1"], "x2": ln["x2"], "y2": ln["y2"], "text": txt})
+    return merged
+
+
+def process_photo(url: str, idx: int, work_dir: Path, gemini_key: str | None, secrets: list[str]) -> tuple[Path, list[str]]:
     raw_path = work_dir / f"raw_{idx:02d}.jpg"
     out_path = work_dir / f"clean_{idx:02d}.jpg"
     r = requests.get(url, timeout=30)
@@ -573,27 +560,53 @@ def process_photo(url: str, idx: int, work_dir: Path, ocr: OcrEngine, gemini_key
 
     img = ImageOps.exif_transpose(Image.open(raw_path)).convert("RGB")
     w, h = img.size
-    clean_input = work_dir / f"norm_{idx:02d}.jpg"
-    img.save(clean_input, format="JPEG", quality=95)
+    norm_buf_path = work_dir / f"norm_{idx:02d}.jpg"
+    img.save(norm_buf_path, format="JPEG", quality=94)
 
-    blocks = ocr.detect_cyrillic_lines(clean_input)
-    ru_texts = [b["text"] for b in blocks]
-    en_texts = translate_russian_banners(ru_texts, gemini_key, secrets)
+    arr = np.array(img)
+    regions = detect_photo_regions_gemini(norm_buf_path.read_bytes(), gemini_key, secrets)
+    en_collected: list[str] = []
 
-    for b, en in zip(blocks, en_texts):
-        bw = b["x2"] - b["x1"]
-        bh = b["y2"] - b["y1"]
-        pad_x = max(14, int(bw * 0.08))
-        pad_y = max(10, int(bh * 0.16))
-        box = (
-            max(0, int(b["x1"]) - pad_x),
-            max(0, int(b["y1"]) - pad_y),
-            min(w, int(b["x2"]) + pad_x),
-            min(h, int(b["y2"]) + pad_y),
-        )
-        render_pill_onto_image(img, box, en)
+    for reg in regions:
+        ym1, xm1, ym2, xm2 = [float(v) for v in reg["box_2d"]]
+        x1 = max(0, int(xm1 / 1000.0 * w) - max(8, int(w * 0.008)))
+        y1 = max(0, int(ym1 / 1000.0 * h) - max(6, int(h * 0.008)))
+        x2 = min(w, int(xm2 / 1000.0 * w) + max(8, int(w * 0.008)))
+        y2 = min(h, int(ym2 / 1000.0 * h) + max(8, int(h * 0.010)))
+        kind = str(reg.get("kind") or "banner").lower()
 
-    # Appetizing food color polish + 100% EXIF strip (no exif/icc saved)
+        if kind == "banner":
+            x1, y1, x2, y2 = refine_white_banner_bounds(arr, x1, y1, x2, y2)
+
+        sampled_bg = sample_local_bg(arr, x1, y1, x2, y2)
+        hint_bg = hex_to_rgb(reg.get("bg_hex"), sampled_bg)
+        bg_rgb = sampled_bg if sum(sampled_bg) > 640 or kind != "banner" else hint_bg
+        fg_rgb = hex_to_rgb(reg.get("text_hex"), (18, 18, 18))
+        en = strip_cyrillic_and_urls(str(reg.get("en_text") or ""))
+        if not en and reg.get("ru_text"):
+            en = translate_lines_fallback([str(reg["ru_text"])], gemini_key, secrets)[0]
+        if en:
+            en_collected.append(en)
+        if kind != "banner" and (x2 - x1) < 120:
+            en = ""
+        paint_seamless_replacement(img, (x1, y1, x2, y2), en, bg_rgb, fg_rgb, kind)
+
+    # Safety pass: check edited image with Tesseract rus to catch any leftover Cyrillic pixels
+    arr_after = np.array(img)
+    leftover = tesseract_cyrillic_blocks(img)
+    if leftover:
+        leftover_en = translate_lines_fallback([b["text"] for b in leftover], gemini_key, secrets)
+        for b, en in zip(leftover, leftover_en):
+            px1 = max(0, int(b["x1"]) - 10)
+            py1 = max(0, int(b["y1"]) - 8)
+            px2 = min(w, int(b["x2"]) + 10)
+            py2 = min(h, int(b["y2"]) + 8)
+            bg_rgb = sample_local_bg(arr_after, px1, py1, px2, py2)
+            fg_rgb = (18, 18, 18) if sum(bg_rgb) > 380 else (255, 255, 255)
+            en_collected.append(en)
+            paint_seamless_replacement(img, (px1, py1, px2, py2), en, bg_rgb, fg_rgb, "label")
+
+    # Subtle appetizing food color polish + 100% EXIF strip
     img = ImageEnhance.Contrast(img).enhance(1.04)
     img = ImageEnhance.Color(img).enhance(1.08)
     r_ch, g_ch, b_ch = img.split()
@@ -603,9 +616,13 @@ def process_photo(url: str, idx: int, work_dir: Path, ocr: OcrEngine, gemini_key
     img.save(out_path, format="JPEG", quality=93, optimize=True)
 
     exif_len = len(Image.open(out_path).getexif())
-    print(f"[info] Photo {idx}: size={w}x{h} ocr_blocks={len(blocks)} exif_tags={exif_len}")
-    return out_path, en_texts
+    print(f"[info] Photo {idx}: size={w}x{h} gemini_regions={len(regions)} safety_fixes={len(leftover)} exif_tags={exif_len}")
+    return out_path, en_collected
 
+
+# ---------------------------------------------------------------------------
+# Fast Video Processing (NO OCR/Text Change, Subtle Zoom + Color + Metadata Strip)
+# ---------------------------------------------------------------------------
 
 def probe_media(path: Path) -> dict[str, Any]:
     proc = subprocess.run(
@@ -666,147 +683,23 @@ def download_vk_video(item: dict[str, Any], work_dir: Path, cookies_path: Path |
     raise RuntimeError(f"Failed to download VK video {item['id']}: {last_err}")
 
 
-def detect_video_text_tracks(raw_mp4: Path, work_dir: Path, meta: dict[str, Any], ocr: OcrEngine) -> list[dict[str, Any]]:
-    dur = max(meta["duration"], 1.0)
-    timestamps: list[tuple[float, float]] = []
-    t = 0.25
-    while t < min(dur, 8.0):
-        timestamps.append((t, 0.5))
-        t += 0.5
-    t = max(8.0, t)
-    while t < dur - 0.1:
-        timestamps.append((t, 1.0))
-        t += 1.0
-    if not timestamps:
-        timestamps = [(0.1, min(1.0, dur))]
-
-    tracks: list[dict[str, Any]] = []
-    active: list[dict[str, Any]] = []
-
-    for ts, step in timestamps[:90]:
-        jpg = work_dir / "sample.jpg"
-        proc = subprocess.run(
-            ["ffmpeg", "-y", "-ss", f"{ts:.2f}", "-i", str(raw_mp4), "-frames:v", "1", "-vf", "scale='min(720,iw)':-2", "-q:v", "4", str(jpg)],
-            capture_output=True, text=True, timeout=20,
-        )
-        if proc.returncode != 0 or not jpg.exists():
-            continue
-        sw, sh = Image.open(jpg).size
-        blocks = ocr.detect_cyrillic_lines(jpg)
-
-        matched_active: set[int] = set()
-        for b in blocks:
-            nx1, ny1, nx2, ny2 = b["x1"] / sw, b["y1"] / sh, b["x2"] / sw, b["y2"] / sh
-            ncx, ncy = (nx1 + nx2) / 2.0, (ny1 + ny2) / 2.0
-            best_idx = -1
-            for idx, tr in enumerate(active):
-                if idx in matched_active:
-                    continue
-                tcx = (tr["nx1"] + tr["nx2"]) / 2.0
-                tcy = (tr["ny1"] + tr["ny2"]) / 2.0
-                if abs(ncx - tcx) <= 0.14 and abs(ncy - tcy) <= 0.10:
-                    best_idx = idx
-                    break
-            if best_idx >= 0:
-                tr = active[best_idx]
-                tr["nx1"] = min(tr["nx1"], nx1)
-                tr["ny1"] = min(tr["ny1"], ny1)
-                tr["nx2"] = max(tr["nx2"], nx2)
-                tr["ny2"] = max(tr["ny2"], ny2)
-                tr["end_t"] = min(dur, ts + step * 0.65)
-                if len(b["text"]) > len(tr["text"]):
-                    tr["text"] = b["text"]
-                matched_active.add(best_idx)
-            else:
-                active.append({
-                    "nx1": nx1, "ny1": ny1, "nx2": nx2, "ny2": ny2,
-                    "start_t": max(0.0, ts - step * 0.6),
-                    "end_t": min(dur, ts + step * 0.65),
-                    "text": b["text"],
-                })
-                matched_active.add(len(active) - 1)
-
-        still_active: list[dict[str, Any]] = []
-        for idx, tr in enumerate(active):
-            if idx in matched_active or (ts - tr["end_t"]) <= 0.6:
-                still_active.append(tr)
-            else:
-                tracks.append(tr)
-        active = still_active
-
-    tracks.extend(active)
-    return tracks
-
-
-def process_video(item: dict[str, Any], work_dir: Path, ocr: OcrEngine, gemini_key: str | None, cookies_path: Path | None, secrets: list[str]) -> tuple[Path, dict[str, Any], list[str]]:
+def process_video_fast(item: dict[str, Any], work_dir: Path, cookies_path: Path | None) -> tuple[Path, dict[str, Any]]:
     raw_mp4 = download_vk_video(item, work_dir, cookies_path)
     meta = probe_media(raw_mp4)
     w, h = meta["width"] or 1080, meta["height"] or 1920
     out_w, out_h = (w // 2) * 2, (h // 2) * 2
     zoom_w, zoom_h = int(round(out_w * 1.04 / 2.0)) * 2, int(round(out_h * 1.04 / 2.0)) * 2
 
-    tracks = detect_video_text_tracks(raw_mp4, work_dir, meta, ocr)
-    ru_texts = [tr["text"] for tr in tracks]
-    en_texts = translate_russian_banners(ru_texts, gemini_key, secrets)
-
     out_path = work_dir / "final_video.mp4"
-    filter_parts = [
-        f"[0:v]scale={zoom_w}:{zoom_h}:flags=lanczos,crop={out_w}:{out_h},"
-        "eq=contrast=1.05:saturation=1.10:brightness=0.01,unsharp=3:3:0.35[v0]"
-    ]
-    input_args = ["-i", str(raw_mp4)]
-    last_label = "v0"
-
-    for idx, (tr, en) in enumerate(zip(tracks, en_texts)):
-        # Project normalized coords after 4% center zoom + generous padding
-        def zoom_coord(n: float) -> float:
-            return max(0.0, min(1.0, 0.5 + (n - 0.5) * 1.04))
-
-        x1 = int(zoom_coord(tr["nx1"]) * out_w)
-        y1 = int(zoom_coord(tr["ny1"]) * out_h)
-        x2 = int(zoom_coord(tr["nx2"]) * out_w)
-        y2 = int(zoom_coord(tr["ny2"]) * out_h)
-        bw, bh = max(20, x2 - x1), max(16, y2 - y1)
-        pad_x = max(16, int(bw * 0.12))
-        pad_y = max(12, int(bh * 0.22))
-        px1 = max(0, x1 - pad_x)
-        py1 = max(0, y1 - pad_y)
-        px2 = min(out_w, x2 + pad_x)
-        py2 = min(out_h, y2 + pad_y)
-        pw, ph = px2 - px1, py2 - py1
-        if pw < 24 or ph < 18:
-            continue
-
-        pill_canvas = Image.new("RGBA", (pw, ph), (0, 0, 0, 0))
-        d = ImageDraw.Draw(pill_canvas)
-        radius = max(10, min(28, int(min(pw, ph) * 0.28)))
-        d.rounded_rectangle([0, 0, pw - 1, ph - 1], radius=radius, fill=(255, 252, 245, 246), outline=(225, 220, 210, 255), width=2)
-        font, lines, spacing = wrap_and_fit_text(d, en, max(20, pw - 20), max(12, ph - 12))
-        heights = [d.textbbox((0, 0), ln, font=font)[3] - d.textbbox((0, 0), ln, font=font)[1] for ln in lines]
-        widths = [d.textbbox((0, 0), ln, font=font)[2] - d.textbbox((0, 0), ln, font=font)[0] for ln in lines]
-        total_h = sum(heights) + spacing * max(0, len(lines) - 1)
-        cy = (ph - total_h) / 2.0
-        for l_idx, ln in enumerate(lines):
-            cx = (pw - widths[l_idx]) / 2.0
-            d.text((cx, cy), ln, font=font, fill=(24, 24, 24, 255))
-            cy += heights[l_idx] + spacing
-
-        pill_png = work_dir / f"pill_{idx:02d}.png"
-        pill_canvas.save(pill_png, format="PNG")
-        in_idx = (len(input_args) // 2)
-        input_args.extend(["-i", str(pill_png)])
-        next_label = f"v{idx + 1}"
-        st, et = max(0.0, tr["start_t"]), max(tr["start_t"] + 0.4, tr["end_t"])
-        filter_parts.append(
-            f"[{last_label}][{in_idx}:v]overlay={px1}:{py1}:enable='between(t,{st:.2f},{et:.2f})'[{next_label}]"
-        )
-        last_label = next_label
-
+    vf = (
+        f"scale={zoom_w}:{zoom_h}:flags=lanczos,"
+        f"crop={out_w}:{out_h},"
+        "eq=contrast=1.05:saturation=1.10:brightness=0.01,"
+        "unsharp=3:3:0.35"
+    )
     cmd = [
-        "ffmpeg", "-y",
-        *input_args,
-        "-filter_complex", ";".join(filter_parts),
-        "-map", f"[{last_label}]",
+        "ffmpeg", "-y", "-i", str(raw_mp4),
+        "-map", "0:v:0",
         "-map", "0:a:0?",
         "-dn", "-sn",
         "-map_metadata", "-1",
@@ -816,21 +709,22 @@ def process_video(item: dict[str, Any], work_dir: Path, ocr: OcrEngine, gemini_k
         "-fflags", "+bitexact",
         "-flags:v", "+bitexact",
         "-flags:a", "+bitexact",
+        "-vf", vf,
         "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p",
         *(["-af", "loudnorm=I=-14:TP=-1.5:LRA=11", "-c:a", "aac", "-b:a", "192k"] if meta["has_audio"] else ["-an"]),
         "-movflags", "+faststart",
         str(out_path),
     ]
-    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=480)
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=420)
     if proc.returncode != 0 or not out_path.exists() or out_path.stat().st_size == 0:
         raise RuntimeError(f"FFmpeg video encode failed: {(proc.stderr or '')[-350:]}")
 
     final_meta = probe_media(out_path)
     print(
-        f"[info] Video ready={final_meta['width']}x{final_meta['height']} tracks={len(tracks)} "
+        f"[info] Fast video ready={final_meta['width']}x{final_meta['height']} "
         f"format_tags={final_meta['format_tags']} stream_tags={final_meta['stream_tags']}"
     )
-    return out_path, final_meta, en_texts
+    return out_path, final_meta
 
 
 # ---------------------------------------------------------------------------
@@ -972,7 +866,6 @@ def save_posted_ids(path: Path, ids: list[str]) -> None:
 
 def deliver_item(
     item: dict[str, Any],
-    ocr: OcrEngine,
     page_id: str,
     page_token: str,
     gemini_key: str | None,
@@ -982,15 +875,15 @@ def deliver_item(
     with tempfile.TemporaryDirectory(prefix="vk_food_") as tmp:
         work_dir = Path(tmp)
         if item["kind"] == "video":
-            mp4_path, meta, en_ocr = process_video(item, work_dir, ocr, gemini_key, cookies_path, secrets)
-            caption = generate_food_caption(item["caption"], en_ocr, gemini_key, secrets)
+            mp4_path, meta = process_video_fast(item, work_dir, cookies_path)
+            caption = generate_food_caption(item["caption"] or item["title"], [], gemini_key, secrets)
             fb_id, fb_url = publish_video_to_fb(page_id, page_token, mp4_path, caption, meta, secrets)
             print(f"[ok] Published VK {item['id']} (video {meta['width']}x{meta['height']}) -> FB {fb_id} ({fb_url})")
         else:
             photo_paths: list[Path] = []
             all_ocr_en: list[str] = []
             for idx, p_url in enumerate(item["photo_urls"][:10]):
-                p_path, en_lines = process_photo(p_url, idx, work_dir, ocr, gemini_key, secrets)
+                p_path, en_lines = process_photo(p_url, idx, work_dir, gemini_key, secrets)
                 photo_paths.append(p_path)
                 all_ocr_en.extend(en_lines)
             caption = generate_food_caption(item["caption"], all_ocr_en, gemini_key, secrets)
@@ -1040,8 +933,7 @@ def main() -> int:
         if force_test_latest:
             newest = items[-1]
             print(f"[info] force_test_latest: delivering newest {newest['id']} ({newest['kind']}) and marking {len(items)} seen.")
-            ocr = OcrEngine()
-            deliver_item(newest, ocr, page_id, page_token, gemini_key, cookies_file, secrets)
+            deliver_item(newest, page_id, page_token, gemini_key, cookies_file, secrets)
             for it in items:
                 posted_ids = mark_item_ids(posted_ids, it)
             save_posted_ids(posted_path, posted_ids)
@@ -1050,8 +942,7 @@ def main() -> int:
         if not posted_ids:
             newest = items[-1]
             print(f"[info] First-run bootstrap: delivering {newest['id']} ({newest['kind']}) and marking older seen.")
-            ocr = OcrEngine()
-            deliver_item(newest, ocr, page_id, page_token, gemini_key, cookies_file, secrets)
+            deliver_item(newest, page_id, page_token, gemini_key, cookies_file, secrets)
             for it in items:
                 if it["id"] != newest["id"]:
                     posted_ids = mark_item_ids(posted_ids, it)
@@ -1068,9 +959,8 @@ def main() -> int:
             return 0
 
         print(f"[info] Found {len(unseen)} new VK item(s).")
-        ocr = OcrEngine()
         for entry in unseen:
-            deliver_item(entry, ocr, page_id, page_token, gemini_key, cookies_file, secrets)
+            deliver_item(entry, page_id, page_token, gemini_key, cookies_file, secrets)
             posted_ids = mark_item_ids(posted_ids, entry)
             save_posted_ids(posted_path, posted_ids)
 
