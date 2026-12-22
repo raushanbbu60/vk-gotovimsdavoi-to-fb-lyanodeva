@@ -28,6 +28,8 @@ GEMINI_MODELS = [
 ]
 
 CYRILLIC_RE = re.compile(r"[\u0400-\u04FF]")
+# Letters unique to Cyrillic (not Latin homoglyphs like а/е/о/р/с/х) to avoid Tesseract false-positives on English text
+UNIQUE_CYRILLIC_RE = re.compile(r"[бвгджзийклмнптфцчшщъыьэюяёБВГДЖЗИЙКЛМНПТФЦЧШЩЪЫЬЭЮЯЁ]")
 ENGAGEMENT_BAIT_RE = re.compile(
     r"\b(like|share|comment|follow|subscribe|tag a friend|tag someone|smash that)\b",
     re.IGNORECASE,
@@ -357,11 +359,13 @@ def sample_local_bg(arr: np.ndarray, x1: int, y1: int, x2: int, y2: int) -> tupl
         med = np.median(patch, axis=0)
         return (int(med[0]), int(med[1]), int(med[2]))
     samples = np.concatenate(ring, axis=0)
-    # Prefer the brighter surface mode on white/light banners so dark border shadows don't muddy white cards
     lum = samples.mean(axis=1)
-    bright = samples[lum >= np.percentile(lum, 60)]
+    bright = samples[lum >= np.percentile(lum, 70)]
     chosen = np.median(bright if len(bright) > 0 else samples, axis=0)
-    return (int(chosen[0]), int(chosen[1]), int(chosen[2]))
+    rgb = (int(chosen[0]), int(chosen[1]), int(chosen[2]))
+    if min(rgb) >= 242:
+        return (255, 255, 255)
+    return rgb
 
 
 def refine_white_banner_bounds(arr: np.ndarray, x1: int, y1: int, x2: int, y2: int) -> tuple[int, int, int, int]:
@@ -509,7 +513,7 @@ def tesseract_cyrillic_blocks(img: Image.Image) -> list[dict[str, Any]]:
             conf = float(data["conf"][i])
         except Exception:
             conf = -1.0
-        if not word or conf < 30 or not CYRILLIC_RE.search(word):
+        if not word or conf < 40 or not CYRILLIC_RE.search(word):
             continue
         x, y, bw, bh = int(data["left"][i]), int(data["top"][i]), int(data["width"][i]), int(data["height"][i])
         key = (int(data["block_num"][i]), int(data["par_num"][i]), int(data["line_num"][i]))
@@ -548,7 +552,18 @@ def tesseract_cyrillic_blocks(img: Image.Image) -> list[dict[str, Any]]:
                 break
         if not placed:
             merged.append({"x1": ln["x1"], "y1": ln["y1"], "x2": ln["x2"], "y2": ln["y2"], "text": txt})
-    return merged
+    # Keep only blocks that genuinely contain Cyrillic-specific characters
+    return [b for b in merged if UNIQUE_CYRILLIC_RE.search(b["text"])]
+
+
+def boxes_overlap(a: tuple[int, int, int, int], b: tuple[int, int, int, int]) -> bool:
+    ix1, iy1 = max(a[0], b[0]), max(a[1], b[1])
+    ix2, iy2 = min(a[2], b[2]), min(a[3], b[3])
+    if ix2 <= ix1 or iy2 <= iy1:
+        return False
+    inter = (ix2 - ix1) * (iy2 - iy1)
+    area_b = max(1, (b[2] - b[0]) * (b[3] - b[1]))
+    return (inter / area_b) > 0.15
 
 
 def process_photo(url: str, idx: int, work_dir: Path, gemini_key: str | None, secrets: list[str]) -> tuple[Path, list[str]]:
@@ -566,6 +581,7 @@ def process_photo(url: str, idx: int, work_dir: Path, gemini_key: str | None, se
     arr = np.array(img)
     regions = detect_photo_regions_gemini(norm_buf_path.read_bytes(), gemini_key, secrets)
     en_collected: list[str] = []
+    covered_boxes: list[tuple[int, int, int, int]] = []
 
     for reg in regions:
         ym1, xm1, ym2, xm2 = [float(v) for v in reg["box_2d"]]
@@ -590,10 +606,14 @@ def process_photo(url: str, idx: int, work_dir: Path, gemini_key: str | None, se
         if kind != "banner" and (x2 - x1) < 120:
             en = ""
         paint_seamless_replacement(img, (x1, y1, x2, y2), en, bg_rgb, fg_rgb, kind)
+        covered_boxes.append((x1, y1, x2, y2))
 
-    # Safety pass: check edited image with Tesseract rus to catch any leftover Cyrillic pixels
+    # Safety pass: only check regions NOT already replaced by Gemini
     arr_after = np.array(img)
-    leftover = tesseract_cyrillic_blocks(img)
+    leftover = [
+        b for b in tesseract_cyrillic_blocks(img)
+        if not any(boxes_overlap(cb, (int(b["x1"]), int(b["y1"]), int(b["x2"]), int(b["y2"]))) for cb in covered_boxes)
+    ]
     if leftover:
         leftover_en = translate_lines_fallback([b["text"] for b in leftover], gemini_key, secrets)
         for b, en in zip(leftover, leftover_en):
