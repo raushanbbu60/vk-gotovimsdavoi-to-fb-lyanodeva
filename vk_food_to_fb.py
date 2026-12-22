@@ -8,6 +8,11 @@ import time
 from pathlib import Path
 from typing import Any
 
+# Prevent PaddlePaddle 3.x PIR/OneDNN NotImplementedError on GitHub Linux CPUs
+os.environ.setdefault("FLAGS_use_mkldnn", "0")
+os.environ.setdefault("FLAGS_enable_pir_api", "0")
+os.environ.setdefault("PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK", "True")
+
 import requests
 from PIL import Image, ImageDraw, ImageEnhance, ImageFilter, ImageFont, ImageOps
 
@@ -206,7 +211,9 @@ class OcrEngine:
         try:
             from paddleocr import PaddleOCR
             for kwargs in (
+                {"use_textline_orientation": True, "lang": "ru", "enable_mkldnn": False},
                 {"use_textline_orientation": True, "lang": "ru"},
+                {"use_angle_cls": True, "lang": "ru", "use_gpu": False, "enable_mkldnn": False, "show_log": False},
                 {"use_angle_cls": True, "lang": "ru", "show_log": False},
                 {"lang": "ru"},
             ):
@@ -215,11 +222,14 @@ class OcrEngine:
                     self.backend = "paddle"
                     print(f"[info] Initialized PaddleOCR ({kwargs})")
                     return
-                except TypeError:
+                except (TypeError, ValueError):
                     continue
         except Exception as exc:
             print(f"[warn] PaddleOCR init failed ({exc}); trying EasyOCR...", file=sys.stderr)
 
+        self._init_easyocr()
+
+    def _init_easyocr(self) -> None:
         try:
             import easyocr
             self.engine = easyocr.Reader(["ru", "en"], gpu=False, verbose=False)
@@ -231,7 +241,12 @@ class OcrEngine:
     def detect_cyrillic_lines(self, image_path: Path) -> list[dict[str, Any]]:
         raw_boxes: list[dict[str, Any]] = []
         if self.backend == "paddle":
-            raw_boxes = self._run_paddle(image_path)
+            try:
+                raw_boxes = self._run_paddle(image_path)
+            except Exception as exc:
+                print(f"[warn] PaddleOCR inference failed ({exc}); switching to EasyOCR fallback...", file=sys.stderr)
+                self._init_easyocr()
+                raw_boxes = self._run_easyocr(image_path)
         elif self.backend == "easyocr":
             raw_boxes = self._run_easyocr(image_path)
 
